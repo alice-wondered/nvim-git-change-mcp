@@ -33,13 +33,36 @@ type RepoInfo struct {
 }
 
 type BranchRow struct {
-	Path   string `json:"path"`
-	Status string `json:"status"`
+	Path          string     `json:"path"`
+	Status        string     `json:"status"`
+	OldLineSpans  []LineSpan `json:"old_line_spans,omitempty"`
+	NewLineSpans  []LineSpan `json:"new_line_spans,omitempty"`
+	AddedLines    []string   `json:"added_lines,omitempty"`
+	RemovedLines  []string   `json:"removed_lines,omitempty"`
+	DiffTruncated bool       `json:"diff_truncated,omitempty"`
 }
 
 type WorkingRow struct {
-	Path string `json:"path"`
-	XY   string `json:"xy"`
+	Path          string     `json:"path"`
+	XY            string     `json:"xy"`
+	OldLineSpans  []LineSpan `json:"old_line_spans,omitempty"`
+	NewLineSpans  []LineSpan `json:"new_line_spans,omitempty"`
+	AddedLines    []string   `json:"added_lines,omitempty"`
+	RemovedLines  []string   `json:"removed_lines,omitempty"`
+	DiffTruncated bool       `json:"diff_truncated,omitempty"`
+}
+
+type LineSpan struct {
+	Start int `json:"start"`
+	Count int `json:"count"`
+}
+
+type DiffDetail struct {
+	OldLineSpans  []LineSpan
+	NewLineSpans  []LineSpan
+	AddedLines    []string
+	RemovedLines  []string
+	DiffTruncated bool
 }
 
 type Snapshot struct {
@@ -111,7 +134,7 @@ func runGit(path string, args ...string) (string, error) {
 		}
 		return "", err
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return strings.TrimRight(stdout.String(), "\r\n"), nil
 }
 
 func gitRepoInfo(path string) (*RepoInfo, error) {
@@ -191,14 +214,135 @@ func parseWorkingRows(out string) []WorkingRow {
 	return rows
 }
 
+func parseDiffPath(line string) string {
+	if strings.HasPrefix(line, "+++ b/") {
+		return strings.TrimPrefix(line, "+++ b/")
+	}
+	if strings.HasPrefix(line, "+++ ") {
+		return strings.TrimPrefix(line, "+++ ")
+	}
+	return ""
+}
+
+func parseHunkSpan(chunk string) (int, int, bool) {
+	if chunk == "" {
+		return 0, 0, false
+	}
+	parts := strings.SplitN(strings.TrimPrefix(chunk, "-"), ",", 2)
+	if len(parts) == 1 {
+		n, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return 0, 0, false
+		}
+		return n, 1, true
+	}
+	start, err1 := strconv.Atoi(parts[0])
+	count, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return start, count, true
+}
+
+func parseUnifiedDiffDetails(diffOut string) map[string]DiffDetail {
+	const maxSampleLines = 120
+	result := map[string]DiffDetail{}
+	currentPath := ""
+
+	for _, line := range strings.Split(diffOut, "\n") {
+		if strings.HasPrefix(line, "+++ ") {
+			p := parseDiffPath(line)
+			if p != "" && p != "/dev/null" {
+				currentPath = p
+				if _, ok := result[currentPath]; !ok {
+					result[currentPath] = DiffDetail{}
+				}
+			}
+			continue
+		}
+		if currentPath == "" {
+			continue
+		}
+		detail := result[currentPath]
+
+		if strings.HasPrefix(line, "@@") {
+			parts := strings.Fields(line)
+			if len(parts) >= 3 {
+				if start, count, ok := parseHunkSpan(parts[1]); ok {
+					detail.OldLineSpans = append(detail.OldLineSpans, LineSpan{Start: start, Count: count})
+				}
+				if start, count, ok := parseHunkSpan(parts[2]); ok {
+					detail.NewLineSpans = append(detail.NewLineSpans, LineSpan{Start: start, Count: count})
+				}
+			}
+			result[currentPath] = detail
+			continue
+		}
+
+		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
+			if len(detail.AddedLines) < maxSampleLines {
+				detail.AddedLines = append(detail.AddedLines, strings.TrimPrefix(line, "+"))
+			} else {
+				detail.DiffTruncated = true
+			}
+			result[currentPath] = detail
+			continue
+		}
+		if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
+			if len(detail.RemovedLines) < maxSampleLines {
+				detail.RemovedLines = append(detail.RemovedLines, strings.TrimPrefix(line, "-"))
+			} else {
+				detail.DiffTruncated = true
+			}
+			result[currentPath] = detail
+		}
+	}
+
+	return result
+}
+
+func applyDiffDetailsToBranchRows(rows []BranchRow, details map[string]DiffDetail) []BranchRow {
+	for i := range rows {
+		d, ok := details[rows[i].Path]
+		if !ok {
+			continue
+		}
+		rows[i].OldLineSpans = d.OldLineSpans
+		rows[i].NewLineSpans = d.NewLineSpans
+		rows[i].AddedLines = d.AddedLines
+		rows[i].RemovedLines = d.RemovedLines
+		rows[i].DiffTruncated = d.DiffTruncated
+	}
+	return rows
+}
+
+func applyDiffDetailsToWorkingRows(rows []WorkingRow, details map[string]DiffDetail) []WorkingRow {
+	for i := range rows {
+		d, ok := details[rows[i].Path]
+		if !ok {
+			continue
+		}
+		rows[i].OldLineSpans = d.OldLineSpans
+		rows[i].NewLineSpans = d.NewLineSpans
+		rows[i].AddedLines = d.AddedLines
+		rows[i].RemovedLines = d.RemovedLines
+		rows[i].DiffTruncated = d.DiffTruncated
+	}
+	return rows
+}
+
 func collectSnapshot(repoRoot, baseRef string) Snapshot {
 	bOut, _ := runGit(repoRoot, "diff", "--name-status", "--diff-filter=ACMR", fmt.Sprintf("%s...HEAD", baseRef))
 	wOut, _ := runGit(repoRoot, "status", "--porcelain=1", "-uall")
+	bDiffOut, _ := runGit(repoRoot, "diff", "--no-color", "--unified=0", "--diff-filter=ACMR", fmt.Sprintf("%s...HEAD", baseRef))
+	wDiffOut, _ := runGit(repoRoot, "diff", "--no-color", "--unified=0", "HEAD")
 	head, _ := runGit(repoRoot, "rev-parse", "HEAD")
 	branch, _ := runGit(repoRoot, "rev-parse", "--abbrev-ref", "HEAD")
 
 	bRows := parseBranchRows(bOut)
 	wRows := parseWorkingRows(wOut)
+	bRows = applyDiffDetailsToBranchRows(bRows, parseUnifiedDiffDetails(bDiffOut))
+	wRows = applyDiffDetailsToWorkingRows(wRows, parseUnifiedDiffDetails(wDiffOut))
 	seen := map[string]struct{}{}
 	for _, r := range bRows {
 		seen[r.Path] = struct{}{}
@@ -273,21 +417,34 @@ func readEventsSince(path string, since, limit int) ([]Event, error) {
 	defer f.Close()
 
 	events := []Event{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		var ev Event
-		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
-			continue
+	rd := bufio.NewReader(f)
+	for {
+		line, readErr := rd.ReadBytes('\n')
+		if len(line) > 0 {
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				if readErr == nil {
+					continue
+				}
+			} else {
+				var ev Event
+				if err := json.Unmarshal(line, &ev); err == nil {
+					if ev.Seq > since {
+						events = append(events, ev)
+						if len(events) >= limit {
+							return events, nil
+						}
+					}
+				}
+			}
 		}
-		if ev.Seq <= since {
-			continue
-		}
-		events = append(events, ev)
-		if len(events) >= limit {
-			break
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return events, nil
+			}
+			return nil, readErr
 		}
 	}
-	return events, sc.Err()
 }
 
 func dialAndCall(socketPath, method string, params map[string]any, timeout time.Duration) (map[string]any, error) {

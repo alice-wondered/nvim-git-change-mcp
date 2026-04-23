@@ -389,6 +389,15 @@ func safeSocketCall(path, method string, params map[string]any, autoStart bool) 
 	return resp
 }
 
+func safeSocketCallWithRecovery(path, method string, params map[string]any, preferredBase string) map[string]any {
+	resp := safeSocketCall(path, method, params, false)
+	if resp["daemon"] != "down" {
+		return resp
+	}
+	_, _ = ensureAgent(path, preferredBase)
+	return safeSocketCall(path, method, params, false)
+}
+
 func newAgent(repo RepoInfo, base string, poll time.Duration) (*Agent, error) {
 	_ = os.MkdirAll(filepath.Dir(repo.Meta), 0o755)
 	a := &Agent{
@@ -875,45 +884,78 @@ func cmdDaemon(args []string) int {
 	return 0
 }
 
-func readLSPMessage(r *bufio.Reader) (map[string]any, error) {
-	headers := map[string]string{}
-	for {
-		line, err := r.ReadString('\n')
-		if err != nil {
-			return nil, err
+type mcpTransport int
+
+const (
+	mcpTransportJSONLine mcpTransport = iota
+	mcpTransportLSPHeaders
+)
+
+func readMCPMessage(r *bufio.Reader) (map[string]any, mcpTransport, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, mcpTransportJSONLine, err
+	}
+	first := strings.TrimRight(line, "\r\n")
+	trimmed := strings.TrimSpace(first)
+	if trimmed == "" {
+		return nil, mcpTransportJSONLine, errors.New("empty message")
+	}
+
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		msg := map[string]any{}
+		if err := json.Unmarshal([]byte(trimmed), &msg); err != nil {
+			return nil, mcpTransportJSONLine, err
 		}
-		line = strings.TrimRight(line, "\r\n")
-		if line == "" {
+		return msg, mcpTransportJSONLine, nil
+	}
+
+	headers := map[string]string{}
+	if parts := strings.SplitN(first, ":", 2); len(parts) == 2 {
+		headers[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
+	}
+	for {
+		h, err := r.ReadString('\n')
+		if err != nil {
+			return nil, mcpTransportLSPHeaders, err
+		}
+		h = strings.TrimRight(h, "\r\n")
+		if h == "" {
 			break
 		}
-		parts := strings.SplitN(line, ":", 2)
+		parts := strings.SplitN(h, ":", 2)
 		if len(parts) != 2 {
 			continue
 		}
 		headers[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
 	}
+
 	cl := headers["content-length"]
 	n, err := strconv.Atoi(cl)
 	if err != nil || n <= 0 {
-		return nil, errors.New("invalid content-length")
+		return nil, mcpTransportLSPHeaders, errors.New("invalid content-length")
 	}
 	body := make([]byte, n)
 	if _, err := io.ReadFull(r, body); err != nil {
-		return nil, err
+		return nil, mcpTransportLSPHeaders, err
 	}
 	msg := map[string]any{}
 	if err := json.Unmarshal(body, &msg); err != nil {
-		return nil, err
+		return nil, mcpTransportLSPHeaders, err
 	}
-	return msg, nil
+	return msg, mcpTransportLSPHeaders, nil
 }
 
-func writeLSPMessage(w io.Writer, payload map[string]any) error {
+func writeMCPMessage(w io.Writer, payload map[string]any, transport mcpTransport) error {
 	b, _ := json.Marshal(payload)
-	if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(b)); err != nil {
+	if transport == mcpTransportLSPHeaders {
+		if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(b)); err != nil {
+			return err
+		}
+		_, err := w.Write(b)
 		return err
 	}
-	_, err := w.Write(b)
+	_, err := w.Write(append(b, '\n'))
 	return err
 }
 
@@ -957,7 +999,7 @@ func cmdMCP(_ []string) int {
 	wr := os.Stdout
 
 	for {
-		req, err := readLSPMessage(rd)
+		req, transport, err := readMCPMessage(rd)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return 0
@@ -969,18 +1011,28 @@ func cmdMCP(_ []string) int {
 
 		switch method {
 		case "initialize":
-			_ = writeLSPMessage(wr, map[string]any{
+			protocolVersion := "2025-03-26"
+			if params, ok := req["params"].(map[string]any); ok {
+				if v, ok := params["protocolVersion"].(string); ok && strings.TrimSpace(v) != "" {
+					protocolVersion = v
+				}
+			}
+			_ = writeMCPMessage(wr, map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
 				"result": map[string]any{
-					"protocolVersion": "2024-11-05",
+					"protocolVersion": protocolVersion,
 					"capabilities":    map[string]any{"tools": map[string]any{}},
 					"serverInfo":      map[string]any{"name": "git-change-agent", "version": version},
 				},
-			})
+			}, transport)
+		case "ping":
+			if hasID {
+				_ = writeMCPMessage(wr, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}}, transport)
+			}
 		case "notifications/initialized":
 		case "tools/list":
-			_ = writeLSPMessage(wr, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"tools": mcpTools()}})
+			_ = writeMCPMessage(wr, map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"tools": mcpTools()}}, transport)
 		case "tools/call":
 			params, _ := req["params"].(map[string]any)
 			name, _ := params["name"].(string)
@@ -1004,7 +1056,7 @@ func cmdMCP(_ []string) int {
 				if autoStart {
 					_, _ = ensureAgent(path, baseRef)
 				}
-				res = safeSocketCall(path, "status", map[string]any{}, false)
+				res = safeSocketCallWithRecovery(path, "status", map[string]any{}, baseRef)
 			case "repo_changes_since":
 				since := 0
 				if v, ok := args["since_seq"].(float64); ok {
@@ -1014,35 +1066,35 @@ func cmdMCP(_ []string) int {
 				if v, ok := args["limit"].(float64); ok {
 					limit = int(v)
 				}
-				res = safeSocketCall(path, "changes_since", map[string]any{"since_seq": since, "limit": limit}, false)
+				res = safeSocketCallWithRecovery(path, "changes_since", map[string]any{"since_seq": since, "limit": limit}, "")
 			case "repo_snapshot":
-				res = safeSocketCall(path, "snapshot", map[string]any{}, false)
+				res = safeSocketCallWithRecovery(path, "snapshot", map[string]any{}, "")
 			case "repo_set_base":
 				baseRef := ""
 				if v, ok := args["base_ref"].(string); ok {
 					baseRef = v
 				}
 				_, _ = ensureAgent(path, baseRef)
-				res = safeSocketCall(path, "set_base", map[string]any{"base_ref": baseRef}, false)
+				res = safeSocketCallWithRecovery(path, "set_base", map[string]any{"base_ref": baseRef}, baseRef)
 			case "repo_lease_acquire":
 				clientID := ""
 				if v, ok := args["client_id"].(string); ok {
 					clientID = v
 				}
 				_, _ = ensureAgent(path, "")
-				res = safeSocketCall(path, "register_client", map[string]any{"client_id": clientID}, false)
+				res = safeSocketCallWithRecovery(path, "register_client", map[string]any{"client_id": clientID}, "")
 			case "repo_lease_release":
 				clientID := ""
 				if v, ok := args["client_id"].(string); ok {
 					clientID = v
 				}
-				res = safeSocketCall(path, "unregister_client", map[string]any{"client_id": clientID}, false)
+				res = safeSocketCallWithRecovery(path, "unregister_client", map[string]any{"client_id": clientID}, "")
 			default:
 				res = map[string]any{"ok": false, "error": "unknown tool"}
 			}
 
 			txt, _ := json.Marshal(res)
-			_ = writeLSPMessage(wr, map[string]any{
+			_ = writeMCPMessage(wr, map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
 				"result": map[string]any{
@@ -1050,14 +1102,14 @@ func cmdMCP(_ []string) int {
 					"structuredContent": res,
 					"isError":           res["ok"] != true,
 				},
-			})
+			}, transport)
 		default:
 			if hasID {
-				_ = writeLSPMessage(wr, map[string]any{
+				_ = writeMCPMessage(wr, map[string]any{
 					"jsonrpc": "2.0",
 					"id":      id,
 					"error":   map[string]any{"code": -32601, "message": "Method not found"},
-				})
+				}, transport)
 			}
 		}
 	}
